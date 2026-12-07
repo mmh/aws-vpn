@@ -335,7 +335,7 @@ cmd_prompt() {  # shell prompt indicator; never noisy, never slow, always exit 0
     return 0
   fi
   while IFS= read -r p; do
-    if printf '%s\n' "${act[@]}" | grep -qxF -- "$p"; then
+    if grep -qxF -- "$p" < <(printf '%s\n' "${act[@]}"); then
       out+="${out:+,}${p}"
     fi
   done <<< "$all"
