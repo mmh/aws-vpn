@@ -7,6 +7,9 @@ VERSION="0.1.0"
 CONNECT_TIMEOUT="${VPN_CONNECT_TIMEOUT:-180}"
 POLL_INTERVAL="${VPN_POLL_INTERVAL:-0.5}"
 LOG_DIR="${VPN_LOG_DIR:-/var/log/awsvpnclient}"
+LOCK_FILE="${VPN_LOCK_FILE:-${XDG_RUNTIME_DIR:-/tmp}/aws-vpn-${UID}.lock}"
+WATCH_SETTLE="${VPN_WATCH_SETTLE:-2}"
+WATCH_IDLE="${VPN_WATCH_IDLE:-5}"
 
 # --- output ------------------------------------------------------------------
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
@@ -17,6 +20,7 @@ fi
 step()    { printf '%s==>%s %s\n' "$BOLD" "$RESET" "$*"; }
 info()    { printf '%s>%s %s\n' "$CYAN" "$RESET" "$*"; }
 success() { printf '%s✓%s %s\n' "$GREEN" "$RESET" "$*"; }
+notice()  { printf '%s!%s %s\n' "$YELLOW" "$RESET" "$*"; }
 warn()    { printf '%s!%s %s\n' "$YELLOW" "$RESET" "$*" >&2; }
 err()     { printf '%s✗%s %s\n' "$RED" "$RESET" "$*" >&2; }
 die()     { err "$@"; exit 1; }
@@ -34,6 +38,7 @@ ${BOLD}Commands:${RESET}
   ${CYAN}disconnect${RESET} ${DIM}[profile|all]${RESET}  Disconnect one, several (picker) or all  ${DIM}(alias: down)${RESET}
   ${CYAN}list${RESET}                     List profiles                            ${DIM}(alias: ls)${RESET}
   ${CYAN}logs${RESET} ${DIM}[profile]${RESET}           Tail the daemon log
+  ${CYAN}watch${RESET}                    Reconnect tunnels the daemon drops, until stopped
   ${CYAN}prompt${RESET}                   Connection indicator for the shell prompt
   ${CYAN}-v${RESET}, ${CYAN}--version${RESET}            Print version
   ${CYAN}-h${RESET}, ${CYAN}--help${RESET}               This help
@@ -47,6 +52,32 @@ require() {  # require <binary> <hint>
   command -v "$1" > /dev/null 2>&1 || die "$1 not found, $2"
 }
 
+# One vpn command at a time may change connections: resetting half-open connections
+# would otherwise break the browser login another vpn command is waiting on. The lock
+# is held on fd 9 until the command exits or calls unlock.
+LOCKED=""
+lock() {
+  [[ -z $LOCKED ]] || return 0
+  command -v flock > /dev/null 2>&1 || return 0
+  exec 9>> "$LOCK_FILE" || return 0
+  if ! flock -n 9; then
+    info "Waiting for another vpn command to finish..."
+    flock 9
+  fi
+  LOCKED=1
+}
+
+unlock() {
+  exec 9>&-
+  LOCKED=""
+}
+
+# aws-vpn-client without the lock: a browser it spawns for the SAML login would
+# inherit fd 9 and hold the lock for as long as the browser runs.
+raw_cli() {
+  aws-vpn-client "$@" 9>&-
+}
+
 # Run aws-vpn-client and print its stdout. The 6.x CLI prints success JSON on
 # stdout (exit 0), {"status":"Error","message":...} on stderr (exit 1), plain
 # usage errors on stderr (exit 2), and fails without JSON when the daemon is down.
@@ -57,7 +88,7 @@ cli_text() {
   local outfile errfile rc=0 errtxt msg
   outfile=$(mktemp)
   errfile=$(mktemp)
-  aws-vpn-client "$@" < /dev/null > "$outfile" 2> "$errfile" || rc=$?
+  raw_cli "$@" < /dev/null > "$outfile" 2> "$errfile" || rc=$?
   if (( rc == 0 )); then
     cat "$outfile"
     rm -f "$outfile" "$errfile"
@@ -116,9 +147,9 @@ half_open() {  # slugs the daemon holds in another state (e.g. WaitingForIdentit
   connections | awk -F'\t' -v OFS='\t' '$2 != "Connected" { print $1, $2 }'
 }
 
-conn_status() {  # the daemon's status for $1, empty when it has no connection for it
-  cli list-connections \
-    | jq -r --arg p "$1" 'first(.[] | select(.["profile-name"] == $p) | .["connection-status"]) // empty'
+newest_log() {  # newest daemon log file, empty when there is none
+  # shellcheck disable=SC2012  # need mtime ordering
+  ls -1t "$LOG_DIR"/aws_vpn_client_daemon_*.log 2> /dev/null | head -n 1
 }
 
 uptime_since() {  # $1 = ISO-8601 timestamp -> MM:SS, or HH:MM:SS from one hour
@@ -156,7 +187,7 @@ cmd_list() {
 cancel_connect() {  # SIGINT while waiting: cancel the pending attempt in the daemon
   trap - INT
   echo
-  aws-vpn-client disconnect --profile-name "$1" > /dev/null 2>&1 || true
+  raw_cli disconnect --profile-name "$1" > /dev/null 2>&1 || true
   warn "Cancelled connection to $1"
   exit 130
 }
@@ -186,7 +217,7 @@ connect_profile() {
     esac
     if (( $(date +%s) >= deadline )); then
       trap - INT
-      aws-vpn-client disconnect --profile-name "$slug" > /dev/null 2>&1 || true
+      raw_cli disconnect --profile-name "$slug" > /dev/null 2>&1 || true
       die "Timed out after ${CONNECT_TIMEOUT}s waiting for ${slug}"
     fi
     sleep "$POLL_INTERVAL"
@@ -196,25 +227,30 @@ connect_profile() {
 # A connection that is neither up nor idle. Usually the daemon's own reconnect: since 6.3 it
 # drops every tunnel when a new local subnet appears (e.g. a Docker bridge gets its first
 # container) and reconnects. A SAML profile then waits for a browser login nobody started,
-# holds the SAML callback port for 10 minutes, and the daemon refuses a new connect for it.
+# holds the SAML callback port for 10 minutes, and the daemon refuses a new connect for
+# every profile while that one waits.
 reset_profile() {  # reset_profile <slug> <status>
   warn "${1} is half-open (${2}), resetting it"
-  aws-vpn-client disconnect --profile-name "$1" < /dev/null > /dev/null 2>&1 \
+  raw_cli disconnect --profile-name "$1" < /dev/null > /dev/null 2>&1 \
     || die "Could not reset ${1}; restart the daemon: sudo systemctl restart aws-client-vpn-daemon"
 }
 
-connect_fresh() {  # connect $1, resetting a half-open connection first
-  local st
-  st=$(conn_status "$1")
-  case "$st" in
-    ""|NotConnected|Disconnected) ;;
-    *) reset_profile "$1" "$st" ;;
-  esac
+reset_half_open() {  # whichever profile is half-open blocks the connect, not only the one being connected
+  local slug st
+  while IFS=$'\t' read -r slug st; do
+    [[ -n $slug ]] || continue
+    reset_profile "$slug" "$st"
+  done < <(half_open)
+}
+
+connect_fresh() {  # connect $1, resetting half-open connections first; the caller holds the lock
+  reset_half_open
   connect_profile "$1"
 }
 
 disconnect_profile() {
   local slug="$1" ts up=""
+  lock
   ts=$(active | awk -F'\t' -v s="$slug" '$1 == s { print $2 }')
   [[ -n $ts ]] && up=$(uptime_since "$ts")
   step "Disconnecting from ${BOLD}${slug}${RESET}"
@@ -226,9 +262,16 @@ cmd_toggle() {
   require_profile "$1"
   if is_active "$1"; then
     disconnect_profile "$1"
-  else
-    connect_fresh "$1"
+    return 0
   fi
+  lock
+  # The wait for the lock may have been for a reconnect of this very profile: connect was
+  # the intent, so do not toggle it off again.
+  if is_active "$1"; then
+    info "Already connected to ${1}"
+    return 0
+  fi
+  connect_fresh "$1"
 }
 
 pick_from() {  # pick_from <prompt> <line>... ; prints the chosen line, exit 1 when cancelled
@@ -249,6 +292,7 @@ pick_from() {  # pick_from <prompt> <line>... ; prints the chosen line, exit 1 w
 
 cmd_all() {
   local p
+  lock
   while IFS= read -r p; do
     if is_active "$p"; then
       info "Already connected to ${p}"
@@ -290,7 +334,8 @@ cmd_status() {
   (( n > 0 )) || info "Not connected"
   while IFS=$'\t' read -r slug st; do
     [[ -n $slug ]] || continue
-    warn "${slug} is half-open (${st}), not connected; vpn ${slug} resets it"
+    # on stdout like the rest of the status: callers that drop stderr must still see it
+    notice "${slug} is half-open (${st}), not connected; vpn ${slug} resets it"
   done < <(half_open)
 }
 
@@ -312,14 +357,142 @@ cmd_select() {  # interactive picker, toggles the chosen profile
 
 cmd_logs() {  # cmd_logs [slug]; tails the newest daemon log, filtered by profile when given
   local slug="${1:-}" file
-  # shellcheck disable=SC2012  # need mtime ordering
-  file=$(ls -1t "$LOG_DIR"/aws_vpn_client_daemon_*.log 2> /dev/null | head -n 1) || true
+  file=$(newest_log) || true
   [[ -n $file ]] || die "No daemon log found in ${LOG_DIR}"
   if [[ -n $slug ]]; then
     tail -n 200 -F "$file" | grep --line-buffered -F "profile=${slug}"
   else
     tail -n 200 -F "$file"
   fi
+}
+
+# --- watch -------------------------------------------------------------------
+# The daemon logs this line for every tunnel it drops because a new local subnet came up,
+# followed by the profile. A disconnect the user asked for never produces it.
+WATCH_MARK='LocalNet: session ended reconnect_needed=true profile='
+WATCH_TAIL_PID=""
+LOG_LINE=""
+LOG_PART=""
+
+read_log_line() {  # read_log_line <fd> <timeout>: next full line into LOG_LINE; 1 = timed out, 2 = end of input
+  local chunk rc
+  IFS= read -r -t "$2" -u "$1" chunk
+  rc=$?
+  if (( rc > 128 )); then
+    LOG_PART+="$chunk"   # a timeout can cut a line in two: keep the first piece
+    return 1
+  fi
+  (( rc == 0 )) || return 2
+  LOG_LINE="${LOG_PART}${chunk}"
+  LOG_PART=""
+}
+
+notify() {  # notify [notify-send options] <summary> <body>; silent without a desktop
+  command -v notify-send > /dev/null 2>&1 || return 0
+  notify-send --app-name=vpn --icon=network-vpn "$@" > /dev/null 2>&1 9>&- || true
+}
+
+# A unit that starts before the desktop session has no DISPLAY, and the browser login
+# needs one. The session exports its environment to the systemd user manager: borrow it.
+import_session_env() {
+  local line
+  [[ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] || return 0
+  command -v systemctl > /dev/null 2>&1 || return 0
+  while IFS= read -r line; do
+    case "$line" in
+      DISPLAY=*|WAYLAND_DISPLAY=*|XAUTHORITY=*|XDG_CURRENT_DESKTOP=*) export "${line?}" ;;
+    esac
+  done < <(systemctl --user show-environment 2> /dev/null)
+}
+
+# Reconnect the profiles the given log lines name, in import order, and stop at the first
+# one that fails: the others would wait for the same login. Runs without set -e so the
+# watcher survives; each connect gets a subshell of its own where die only ends that one.
+restore_dropped() {  # restore_dropped <log line>...
+  local list p line i rc want=() restored=()
+  list=$(profiles) || return 0   # daemon unreachable, cli has said so
+  while IFS= read -r p; do
+    for line in "$@"; do
+      if [[ $line == *"${WATCH_MARK}${p} "* || $line == *"${WATCH_MARK}${p}" ]]; then
+        want+=("$p")
+        break
+      fi
+    done
+  done <<< "$list"
+  (( ${#want[@]} )) || return 0
+  warn "The daemon dropped ${want[*]}, reconnecting"
+  import_session_env
+  lock
+  for i in "${!want[@]}"; do
+    p="${want[i]}"
+    if is_active "$p"; then
+      info "Already connected to ${p}"
+      continue
+    fi
+    ( set -e; connect_fresh "$p" )
+    rc=$?
+    if (( rc != 0 )); then
+      err "Could not reconnect ${want[*]:i}"
+      notify --urgency=critical "VPN not reconnected" "Could not reconnect ${want[*]:i}. Run vpn <profile>."
+      break
+    fi
+    restored+=("$p")
+  done
+  unlock
+  if (( ${#restored[@]} )); then
+    success "Reconnected ${restored[*]}"
+    notify "VPN reconnected" "${restored[*]}: dropped by the AWS VPN Client on a new local network"
+  fi
+}
+
+cmd_watch() {  # follow the daemon log and reconnect what the daemon drops; runs until stopped
+  local file fd skip=0 lines
+  set +e   # a failed reconnect must not end the watcher
+  trap '[[ -z $WATCH_TAIL_PID ]] || kill "$WATCH_TAIL_PID" 2> /dev/null' EXIT
+  trap 'exit 0' INT TERM
+  file=$(newest_log)
+  # Only what the daemon logs from now on counts: skip what is already in the file.
+  [[ -z $file ]] || skip=$(stat -c %s "$file" 2> /dev/null || echo 0)
+  info "Watching ${LOG_DIR} for tunnels the daemon drops"
+  while :; do
+    if [[ -z $file ]]; then
+      sleep "$WATCH_IDLE"
+      file=$(newest_log)
+      continue
+    fi
+    exec {fd}< <(exec tail -c "+$(( skip + 1 ))" -F "$file" 2> /dev/null)
+    WATCH_TAIL_PID=$!
+    while :; do
+      read_log_line "$fd" "$WATCH_IDLE"
+      case $? in
+        1) [[ $(newest_log) == "$file" ]] || break   # idle: the daemon moved on to a new file
+           continue ;;
+        2) break ;;                                   # tail is gone
+      esac
+      [[ $LOG_LINE == *"$WATCH_MARK"* ]] || continue
+      # The other tunnels of the same drop follow within a second, and the daemon's own
+      # reconnect attempts need that long to end up waiting or failed. Wait, then take
+      # what has arrived meanwhile.
+      lines=("$LOG_LINE")
+      sleep "$WATCH_SETTLE"
+      while read_log_line "$fd" 0.1; do
+        [[ $LOG_LINE != *"$WATCH_MARK"* ]] || lines+=("$LOG_LINE")
+      done
+      restore_dropped "${lines[@]}"
+    done
+    kill "$WATCH_TAIL_PID" 2> /dev/null
+    WATCH_TAIL_PID=""
+    exec {fd}<&-
+    LOG_PART=""
+    # A file that shows up later is new and is read from the top. The same file again means
+    # tail died: carry on from its end, never replay old drops.
+    skip=0
+    if [[ $(newest_log) == "$file" ]]; then
+      skip=$(stat -c %s "$file" 2> /dev/null || echo 0)
+      sleep 1
+    fi
+    file=$(newest_log)
+  done
 }
 
 cmd_prompt() {  # shell prompt indicator; never noisy, never slow, always exit 0
@@ -358,6 +531,7 @@ main() {
     disconnect|down) cmd_disconnect "${2:-}" ;;
     status|st)    cmd_status ;;
     logs)            cmd_logs "${2:-}" ;;
+    watch)           cmd_watch ;;
     list|ls)      cmd_list ;;
     -*)           usage >&2; exit 1 ;;
     *)            cmd_toggle "$1" ;;

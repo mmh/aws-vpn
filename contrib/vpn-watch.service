@@ -1,0 +1,35 @@
+# Reconnects the tunnels AWS VPN Client 6.3+ drops when a new local subnet comes up.
+#
+# The daemon tears every tunnel down ("LocalNet: new LAN detected") when, for example, a
+# Docker network gets its first container. Its own reconnect cannot finish for a SAML
+# profile: nothing opens the browser login. `vpn watch` follows the daemon log and
+# reconnects exactly the profiles the daemon dropped, one browser login each. A disconnect
+# you asked for is left alone.
+#
+# This is a user unit, install it without sudo:
+#   install -D -m 644 contrib/vpn-watch.service ~/.config/systemd/user/vpn-watch.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now vpn-watch.service
+#   journalctl --user -u vpn-watch.service -f      # what it does
+#
+# ExecStart expects vpn in ~/bin, as in the README. Change the path if yours is elsewhere:
+# the systemd user manager does not read your shell's PATH.
+#
+# It hangs on default.target, not graphical-session.target: not every desktop activates
+# that one (XFCE does not). Started that early it has no DISPLAY, so vpn watch takes the
+# session environment from the user manager when it needs the browser.
+
+[Unit]
+Description=Reconnect AWS VPN tunnels the daemon drops
+Documentation=https://github.com/mmh/aws-vpn
+
+[Service]
+ExecStart=%h/bin/vpn watch
+# If no browser is running, the login starts one inside this unit. Stopping or restarting
+# the unit must not take that browser down with it.
+KillMode=process
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

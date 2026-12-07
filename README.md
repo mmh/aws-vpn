@@ -13,6 +13,8 @@ Linux only for now. No sudo needed: the daemon runs as root, the CLI talks to it
 - [AWS VPN Client](https://docs.aws.amazon.com/vpn/latest/clientvpn-user/client-vpn-connect-linux.html) 6.0.1 or later, daemon `aws-client-vpn-daemon` running
 - `jq`
 - `fzf` (optional, for the picker; falls back to a numbered menu)
+- `flock` from util-linux (optional, keeps two `vpn` commands from changing connections at once)
+- `notify-send` (optional, desktop notification from `vpn watch`)
 
 ## Install
 
@@ -43,6 +45,7 @@ $ vpn status                # ✓ Connected to dev (eu-central-1) 12:34, ! prod 
 $ vpn disconnect [dev|all]  # one, all, or a picker when several are up   (alias: down)
 $ vpn list                  # profiles in import order                     (alias: ls)
 $ vpn logs [dev]            # tail the daemon log, filtered by profile
+$ vpn watch                 # reconnect tunnels the daemon drops, runs until stopped
 $ vpn prompt                # 🔒all / 🔒dev,stage / nothing
 ```
 
@@ -55,6 +58,7 @@ vpn_info=$(vpn prompt 2>/dev/null)
 
 Environment: `VPN_CONNECT_TIMEOUT` (seconds to wait for a connection, default 180),
 `VPN_POLL_INTERVAL` (default 0.5), `VPN_LOG_DIR` (default `/var/log/awsvpnclient`),
+`VPN_WATCH_SETTLE` (seconds `vpn watch` lets a drop settle before it reconnects, default 2),
 `VPN_NO_FZF=1` (force the numbered menu), `NO_COLOR`.
 
 ## How it works
@@ -81,13 +85,23 @@ daemon log). A Docker bridge counts: `docker0` has no carrier until the first co
 `docker build` RUN step attaches to it. The daemon then reconnects on its own, but a SAML
 profile needs a browser login nobody started: the first one waits in `WaitingForIdentity`
 for 10 minutes holding the SAML callback port, the others fail with `SamlPortUnavailable`,
-and the daemon refuses a new `connect` for the waiting one.
+and the daemon refuses a new `connect` for every profile while that one waits.
 
-- `vpn <profile>` and `vpn all` reset such a half-open connection (`disconnect`) before
+- `vpn <profile>` and `vpn all` reset every such half-open connection (`disconnect`) before
   connecting, `vpn disconnect` clears it, and `vpn status` lists it.
+- `vpn watch` does that without you: it follows the daemon log and reconnects exactly the
+  profiles the daemon dropped, one browser login each, which takes a few seconds while your
+  SSO session is alive. It stops at the first profile that fails and sends a desktop
+  notification either way. A disconnect you asked for is left alone. Run it as a user service
+  with [`contrib/vpn-watch.service`](contrib/vpn-watch.service). Connections that were open
+  through a tunnel (port-forwards, database sessions) still break.
 - [`contrib/docker0-pin.service`](contrib/docker0-pin.service) keeps `docker0` up with a
   dummy port, so containers on the default bridge no longer look like a new LAN. Compose and
-  other bridge networks are not covered.
+  other bridge networks are not covered: a network created after the tunnel connected is a
+  new subnet whatever you pin, which is what `vpn watch` is for.
+
+`vpn` commands that change connections take a lock (`flock`), so a reset never hits a login
+another `vpn` command or `vpn watch` is waiting on; the second command waits.
 
 DNS: the daemon sets the pushed DNS server on the tunnel interface. Per-environment routing
 domains (so `*.example.internal` goes to the right tunnel when several are up) are not pushed by
@@ -117,7 +131,7 @@ does that job and is out of scope here.
 
 ```bash
 bash test/run.sh                                     # runs against test/stub/aws-vpn-client
-shellcheck vpn vpn.bash test/run.sh test/stub/aws-vpn-client
+shellcheck vpn vpn.bash test/run.sh test/stub/aws-vpn-client test/stub/notify-send
 ```
 
 ## License

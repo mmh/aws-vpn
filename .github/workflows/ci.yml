@@ -14,7 +14,7 @@ jobs:
       - uses: ludeeus/action-shellcheck@2.0.0
         with:
           scandir: .
-          additional_files: vpn test/stub/aws-vpn-client
+          additional_files: vpn test/stub/aws-vpn-client test/stub/notify-send
 
   test:
     runs-on: ubuntu-latest

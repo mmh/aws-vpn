@@ -3,7 +3,9 @@
 #   profiles.json     what list-profiles prints
 #   connections.json  what list-connections prints; connect/disconnect mutate it;
 #                     get-connection-status reports the entry's status; connect
-#                     fails while the profile already has an entry
+#                     fails while the profile already has an entry, and while any
+#                     profile has one that is not Connected
+#   lock-fd-leaks     written when a call inherits vpn's lock on fd 9
 #   status-sequence   one status per line for successive get-connection-status
 #                     calls; the last line repeats forever; optional
 #   config-<slug>     what get-config prints for <slug>
@@ -15,6 +17,11 @@
 set -euo pipefail
 d="${VPN_STUB_DIR:?VPN_STUB_DIR not set}"
 printf '%s\n' "$*" >> "$d/calls.log"
+# vpn keeps its lock on fd 9 and must not pass it on: the browser the real CLI opens
+# for the SAML login would hold the lock for as long as it runs.
+if { true >&9; } 2> /dev/null; then
+  printf '%s\n' "$*" >> "$d/lock-fd-leaks"
+fi
 [[ -e "$d/fail" ]] && exit 1
 
 cmd="${1:-}"
@@ -67,8 +74,11 @@ case "$cmd" in
     printf '{\n  "connection-status": "%s"\n}\n' "$status" ;;
   connect)
     has_profile "$profile" || err "Profile '$profile' not found"
-    # The real daemon refuses a connect while it still holds a connection for the profile.
-    is_connected "$profile" && err "Profile already has a connection"
+    # The real daemon refuses a connect while it still holds a connection for the profile,
+    # and for every profile while one is still connecting: all share one SAML callback port.
+    is_connected "$profile" && err "Already connected to profile"
+    busy=$(jq -r 'first(.[] | select(.["connection-status"] != "Connected") | .["profile-name"]) // empty' "$d/connections.json")
+    [[ -n $busy ]] && err "Cannot connect while '$busy' connection is being established. Wait for the connection to complete, then try again."
     if [[ -e "$d/needs-stdin" ]]; then
       read -r _line || err "Username required"
     fi

@@ -6,7 +6,7 @@ _vpn_complete() {
   local cur prev cmds slugs
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD - 1]}"
-  cmds="all status disconnect down list ls logs prompt --help --version"
+  cmds="all status disconnect down list ls logs watch prompt --help --version"
   slugs=$(timeout 1 aws-vpn-client list-profiles 2> /dev/null \
     | jq -r 'sort_by(.["imported-at"]) | .[]["profile-name"]' 2> /dev/null)
 

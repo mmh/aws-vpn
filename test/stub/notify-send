@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Stub of notify-send for tests: records the arguments in $VPN_STUB_DIR/notify.log
+# instead of showing a desktop notification.
+set -euo pipefail
+printf '%s\n' "$*" >> "${VPN_STUB_DIR:?VPN_STUB_DIR not set}/notify.log"

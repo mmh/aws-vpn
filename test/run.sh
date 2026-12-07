@@ -13,6 +13,7 @@ pass=0
 fail=0
 out=""
 rc=0
+watch_pid=""
 
 setup() {
   VPN_STUB_DIR=$(mktemp -d)
@@ -28,6 +29,7 @@ setup() {
 EOF
   echo '[]' > "$VPN_STUB_DIR/connections.json"
   : > "$VPN_STUB_DIR/calls.log"
+  export VPN_LOCK_FILE="$VPN_STUB_DIR/lock"   # never the lock of a real vpn on this machine
   local p
   for p in dev stage prod; do
     printf 'client\nremote cvpn-endpoint-0123.prod.clientvpn.eu-central-1.amazonaws.com 443\n' > "$VPN_STUB_DIR/config-$p"
@@ -48,6 +50,31 @@ half_open() {  # half_open <slug> <status>: a connection the daemon holds in a s
   jq --arg p "$1" --arg s "$2" '. + [{"profile-name": $p, "initiated-by": "t", "connection-status": $s, "last-updated-at": "2026-09-09T09:00:00+02:00"}]' \
     "$VPN_STUB_DIR/connections.json" > "$VPN_STUB_DIR/c.tmp"
   mv "$VPN_STUB_DIR/c.tmp" "$VPN_STUB_DIR/connections.json"
+}
+
+wait_for() {  # wait_for <command>...: poll for up to 10 s until the command succeeds
+  local i
+  for (( i = 0; i < 200; i++ )); do
+    "$@" > /dev/null 2>&1 && return 0
+    sleep 0.05
+  done
+  return 1
+}
+
+drop_line() {  # drop_line <slug> [true|false]: what the daemon logs for a tunnel it ends; true = dropped, reconnect needed
+  printf '2026-09-09T07:00:00.000000Z  INFO ThreadId(29) connection: LocalNet: session ended reconnect_needed=%s profile=%s endpoint_id=cvpn-endpoint-0123\n' \
+    "${2:-true}" "$1"
+}
+
+start_watch() {  # start_watch <logdir>: vpn watch in the background, output in $VPN_STUB_DIR/watch.out
+  VPN_LOG_DIR="$1" VPN_WATCH_SETTLE=0.3 VPN_WATCH_IDLE=0.2 "$root/vpn" watch > "$VPN_STUB_DIR/watch.out" 2>&1 &
+  watch_pid=$!
+  wait_for grep -q "Watching" "$VPN_STUB_DIR/watch.out"
+}
+
+stop_watch() {
+  kill "$watch_pid" 2> /dev/null
+  wait "$watch_pid" 2> /dev/null
 }
 
 run_vpn() {  # runs vpn, captures combined output in $out and exit code in $rc
@@ -97,6 +124,7 @@ t_help() {
   assert_eq "$rc" 0 "help exit code"
   assert_contains "$out" "Usage: vpn" "help mentions usage"
   assert_contains "$out" "prompt" "help lists prompt"
+  assert_contains "$out" "watch" "help lists watch"
 }
 
 t_list_order() {
@@ -315,6 +343,7 @@ t_completion_first_word() {
   assert_contains "$joined" "dev" "completion offers slugs"
   assert_contains "$joined" "status" "completion offers commands"
   assert_contains "$joined" "prompt" "completion offers prompt"
+  assert_contains "$joined" "watch" "completion offers watch"
 }
 
 t_completion_disconnect_arg() {
@@ -405,6 +434,133 @@ t_disconnect_all_half_open() {
   assert_eq "$(calls disconnect | awk '{print $3}' | paste -sd,)" "dev,prod" "disconnect all clears half-open too"
 }
 
+t_all_half_open_later_in_order() {
+  half_open prod WaitingForIdentity   # the daemon refuses dev and stage too while prod waits
+  run_vpn all
+  assert_eq "$rc" 0 "all with a later half-open profile exit code"
+  assert_eq "$(grep -E '^(connect|disconnect) ' "$VPN_STUB_DIR/calls.log" | awk '{print $1 ":" $3}' | paste -sd,)" \
+    "disconnect:prod,connect:dev,connect:stage,connect:prod,connect:prod-us" "half-open profile is reset before the first connect"
+}
+
+t_toggle_resets_other_half_open() {
+  half_open prod WaitingForIdentity
+  run_vpn prod-us
+  assert_eq "$rc" 0 "connect next to a half-open profile exit code"
+  assert_eq "$(grep -E '^(connect|disconnect) ' "$VPN_STUB_DIR/calls.log" | paste -sd,)" \
+    "disconnect --profile-name prod,connect --profile-name prod-us" "the half-open profile is reset, the asked one connected"
+  assert_contains "$out" "! prod is half-open (WaitingForIdentity), resetting it" "reset warning names the blocking profile"
+}
+
+t_status_half_open_stdout() {
+  half_open prod WaitingForIdentity
+  out=$("$root/vpn" status 2> /dev/null)
+  assert_contains "$out" "! prod is half-open (WaitingForIdentity)" "half-open line survives a dropped stderr"
+}
+
+t_lock_not_inherited() {
+  half_open prod WaitingForIdentity
+  run_vpn all
+  run_vpn disconnect all
+  assert_eq "$(cat "$VPN_STUB_DIR/lock-fd-leaks" 2> /dev/null)" "" "the CLI never inherits the lock"
+}
+
+t_toggle_waits_for_lock() {
+  local holder
+  ( flock 9; touch "$VPN_STUB_DIR/held"; sleep 0.5; connected prod ) 9>> "$VPN_LOCK_FILE" &
+  holder=$!
+  wait_for test -e "$VPN_STUB_DIR/held"
+  run_vpn prod   # connect is the intent: prod is down when the command starts
+  wait "$holder"
+  assert_eq "$rc" 0 "waiting connect exit code"
+  assert_contains "$out" "> Waiting for another vpn command to finish..." "says that it waits"
+  assert_contains "$out" "> Already connected to prod" "does not toggle off what came up meanwhile"
+  assert_eq "$(calls connect)$(calls disconnect)" "" "no connect or disconnect after the wait"
+}
+
+t_watch_reconnects() {
+  local logdir log
+  logdir=$(mktemp -d)
+  log="$logdir/aws_vpn_client_daemon_20260909.log"
+  drop_line stage > "$log"            # older than the watcher: must not be replayed
+  half_open prod WaitingForIdentity   # what a drop leaves behind: one profile waits, the others are gone
+  start_watch "$logdir"
+  { drop_line dev false; drop_line prod; drop_line prod-us; } >> "$log"
+  wait_for grep -q "Reconnected prod prod-us" "$VPN_STUB_DIR/watch.out"
+  assert_eq "$?" 0 "watch reports both profiles reconnected"
+  stop_watch
+  rm -rf "$logdir"
+  assert_eq "$(grep -E '^(connect|disconnect) ' "$VPN_STUB_DIR/calls.log" | paste -sd,)" \
+    "disconnect --profile-name prod,connect --profile-name prod,connect --profile-name prod-us" \
+    "watch resets the waiting profile and reconnects only what the daemon dropped"
+  assert_contains "$(cat "$VPN_STUB_DIR/notify.log" 2> /dev/null)" "VPN reconnected" "watch notifies"
+  assert_eq "$(cat "$VPN_STUB_DIR/lock-fd-leaks" 2> /dev/null)" "" "watch keeps the lock from the CLI"
+}
+
+t_watch_skips_reconnected() {
+  local logdir log
+  logdir=$(mktemp -d)
+  log="$logdir/aws_vpn_client_daemon_20260909.log"
+  : > "$log"
+  connected prod                      # reconnected by hand before the watcher got to it
+  start_watch "$logdir"
+  { drop_line prod; drop_line prod-us; } >> "$log"
+  wait_for grep -q "Reconnected prod-us" "$VPN_STUB_DIR/watch.out"
+  assert_eq "$?" 0 "watch reconnects the profile that is still down"
+  stop_watch
+  rm -rf "$logdir"
+  assert_eq "$(grep -E '^(connect|disconnect) ' "$VPN_STUB_DIR/calls.log" | paste -sd,)" \
+    "connect --profile-name prod-us" "watch leaves a connected profile alone"
+}
+
+t_watch_stops_at_failure() {
+  local logdir log
+  logdir=$(mktemp -d)
+  log="$logdir/aws_vpn_client_daemon_20260909.log"
+  : > "$log"
+  echo "boom" > "$VPN_STUB_DIR/error-connect"
+  start_watch "$logdir"
+  { drop_line prod; drop_line prod-us; } >> "$log"
+  wait_for grep -q "Could not reconnect prod prod-us" "$VPN_STUB_DIR/watch.out"
+  assert_eq "$?" 0 "watch reports what it could not reconnect"
+  assert_eq "$(calls connect)" "connect --profile-name prod" "watch stops at the first failure"
+  assert_contains "$(cat "$VPN_STUB_DIR/notify.log" 2> /dev/null)" "VPN not reconnected" "watch notifies about the failure"
+  rm -f "$VPN_STUB_DIR/error-connect"
+  drop_line stage >> "$log"
+  wait_for grep -q "Reconnected stage" "$VPN_STUB_DIR/watch.out"
+  assert_eq "$?" 0 "watch keeps running after a failure"
+  stop_watch
+  rm -rf "$logdir"
+}
+
+t_watch_follows_new_log_files() {
+  local logdir
+  logdir=$(mktemp -d)
+  start_watch "$logdir"               # no log file yet
+  drop_line dev > "$logdir/aws_vpn_client_daemon_20260909.log"
+  wait_for grep -q "Reconnected dev" "$VPN_STUB_DIR/watch.out"
+  assert_eq "$?" 0 "watch picks up the first log file"
+  drop_line stage > "$logdir/aws_vpn_client_daemon_20260910.log"
+  wait_for grep -q "Reconnected stage" "$VPN_STUB_DIR/watch.out"
+  assert_eq "$?" 0 "watch moves on to a newer log file"
+  stop_watch
+  rm -rf "$logdir"
+}
+
+t_watch_survives_rotation() {
+  local logdir log
+  logdir=$(mktemp -d)
+  log="$logdir/aws_vpn_client_daemon_20260909.log"
+  drop_line stage > "$log"
+  start_watch "$logdir"
+  mv "$log" "$log.1"                  # the daemon rotates by size under the same name
+  drop_line dev > "$log"
+  wait_for grep -q "Reconnected dev" "$VPN_STUB_DIR/watch.out"
+  assert_eq "$?" 0 "watch reads on after the log is rotated"
+  stop_watch
+  rm -rf "$logdir"
+  assert_eq "$(calls connect)" "connect --profile-name dev" "rotation does not replay or lose a drop"
+}
+
 test_case "prints version" t_version
 test_case "prints help" t_help
 test_case "list follows import order" t_list_order
@@ -447,6 +603,16 @@ test_case "status idle with a half-open profile" t_status_only_half_open
 test_case "list does not count half-open as connected" t_list_half_open
 test_case "disconnect a half-open profile" t_disconnect_named_half_open
 test_case "disconnect all includes half-open" t_disconnect_all_half_open
+test_case "all resets a half-open profile that comes later" t_all_half_open_later_in_order
+test_case "toggle resets another half-open profile" t_toggle_resets_other_half_open
+test_case "status prints half-open on stdout" t_status_half_open_stdout
+test_case "lock is not passed to the CLI" t_lock_not_inherited
+test_case "toggle waits for the lock and keeps the intent" t_toggle_waits_for_lock
+test_case "watch reconnects dropped profiles" t_watch_reconnects
+test_case "watch skips a profile that is back" t_watch_skips_reconnected
+test_case "watch stops at the first failure and keeps running" t_watch_stops_at_failure
+test_case "watch follows new log files" t_watch_follows_new_log_files
+test_case "watch survives log rotation" t_watch_survives_rotation
 
 echo
 echo "passed: $pass  failed: $fail"
