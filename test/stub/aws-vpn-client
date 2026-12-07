@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Stub of the AWS VPN Client 6.x CLI for tests. All state lives in $VPN_STUB_DIR:
 #   profiles.json     what list-profiles prints
-#   connections.json  what list-connections prints; connect/disconnect mutate it
+#   connections.json  what list-connections prints; connect/disconnect mutate it;
+#                     get-connection-status reports the entry's status; connect
+#                     fails while the profile already has an entry
 #   status-sequence   one status per line for successive get-connection-status
 #                     calls; the last line repeats forever; optional
 #   config-<slug>     what get-config prints for <slug>
@@ -58,14 +60,15 @@ case "$cmd" in
       if (( $(wc -l < "$d/status-sequence") > 1 )); then
         sed -i '1d' "$d/status-sequence"
       fi
-    elif is_connected "$profile"; then
-      status=Connected
     else
-      status=NotConnected
+      status=$(jq -r --arg p "$profile" \
+        'first(.[] | select(.["profile-name"] == $p) | .["connection-status"]) // "NotConnected"' "$d/connections.json")
     fi
     printf '{\n  "connection-status": "%s"\n}\n' "$status" ;;
   connect)
     has_profile "$profile" || err "Profile '$profile' not found"
+    # The real daemon refuses a connect while it still holds a connection for the profile.
+    is_connected "$profile" && err "Profile already has a connection"
     if [[ -e "$d/needs-stdin" ]]; then
       read -r _line || err "Username required"
     fi

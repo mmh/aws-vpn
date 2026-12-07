@@ -1,0 +1,30 @@
+# Keeps docker0 up so AWS VPN Client 6.3+ does not drop every tunnel when a container starts.
+#
+# When a tunnel connects, the daemon records the subnets of all local interfaces that are up,
+# and it tears every tunnel down ("LocalNet: new LAN detected") when a new one appears. docker0
+# has no carrier until a container or a `docker build` RUN step attaches to it, so the first
+# container after connecting looks like a new LAN. A dummy port gives docker0 a carrier all
+# the time, so 172.17.0.0/16 is always in that record.
+#
+# Install, then reconnect the VPN once so the record includes docker0:
+#   sudo install -m 644 contrib/docker0-pin.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now docker0-pin.service
+#
+# Other bridge networks (Compose projects, test networks) are not covered: the first container
+# on one that was down when the tunnel connected still drops the tunnels.
+
+[Unit]
+Description=Keep docker0 up for the AWS VPN Client
+Documentation=https://github.com/mmh/aws-vpn
+After=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'ip link show docker0-pin > /dev/null 2>&1 || ip link add docker0-pin type dummy; ip link set docker0-pin master docker0 up'
+ExecStop=-/bin/sh -c 'ip link del docker0-pin'
+
+[Install]
+WantedBy=docker.service

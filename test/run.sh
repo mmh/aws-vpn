@@ -44,6 +44,12 @@ connected() {  # mark slugs as connected in the stub
   done
 }
 
+half_open() {  # half_open <slug> <status>: a connection the daemon holds in a state other than Connected
+  jq --arg p "$1" --arg s "$2" '. + [{"profile-name": $p, "initiated-by": "t", "connection-status": $s, "last-updated-at": "2026-09-09T09:00:00+02:00"}]' \
+    "$VPN_STUB_DIR/connections.json" > "$VPN_STUB_DIR/c.tmp"
+  mv "$VPN_STUB_DIR/c.tmp" "$VPN_STUB_DIR/connections.json"
+}
+
 run_vpn() {  # runs vpn, captures combined output in $out and exit code in $rc
   out=$("$root/vpn" "$@" 2>&1)
   rc=$?
@@ -337,6 +343,68 @@ t_connect_no_stdin() {
   assert_contains "$out" "✗ Username required" "CLI prompt error surfaces as a message"
 }
 
+t_toggle_resets_half_open() {
+  half_open prod WaitingForIdentity
+  run_vpn prod
+  assert_eq "$rc" 0 "reset and connect exit code"
+  assert_eq "$(grep -E '^(connect|disconnect) ' "$VPN_STUB_DIR/calls.log" | paste -sd,)" \
+    "disconnect --profile-name prod,connect --profile-name prod" "half-open profile is reset before connect"
+  assert_contains "$out" "! prod is half-open (WaitingForIdentity), resetting it" "reset warning"
+  assert_contains "$out" "✓ Connected to prod (eu-central-1)" "connected after reset"
+}
+
+t_reset_fails() {
+  half_open prod Reconnecting
+  echo "boom" > "$VPN_STUB_DIR/error-disconnect"
+  run_vpn prod
+  assert_eq "$rc" 1 "failed reset exit code"
+  assert_contains "$out" "✗ Could not reset prod; restart the daemon: sudo systemctl restart aws-client-vpn-daemon" "failed reset hint"
+  assert_eq "$(calls connect)" "" "no connect after a failed reset"
+}
+
+t_all_resets_half_open() {
+  connected dev
+  half_open prod WaitingForIdentity
+  run_vpn all
+  assert_eq "$rc" 0 "all with half-open exit code"
+  assert_eq "$(calls disconnect)" "disconnect --profile-name prod" "all resets only the half-open profile"
+  assert_eq "$(calls connect | awk '{print $3}' | paste -sd,)" "stage,prod,prod-us" "all connects the rest"
+}
+
+t_status_half_open() {
+  connected dev
+  half_open prod WaitingForIdentity
+  run_vpn status
+  assert_eq "$rc" 0 "status with half-open exit code"
+  assert_eq "$out" $'✓ Connected to dev (eu-central-1) 12:34\n! prod is half-open (WaitingForIdentity), not connected; vpn prod resets it' "status flags half-open"
+}
+
+t_status_only_half_open() {
+  half_open prod-us Reconnecting
+  run_vpn status
+  assert_eq "$out" $'> Not connected\n! prod-us is half-open (Reconnecting), not connected; vpn prod-us resets it' "status idle plus half-open"
+}
+
+t_list_half_open() {
+  half_open prod WaitingForIdentity
+  run_vpn list
+  assert_eq "$out" $'○ dev\n○ stage\n○ prod\n○ prod-us' "half-open is not shown as connected"
+}
+
+t_disconnect_named_half_open() {
+  half_open prod WaitingForIdentity
+  run_vpn disconnect prod
+  assert_eq "$rc" 0 "disconnect half-open exit code"
+  assert_eq "$(calls disconnect)" "disconnect --profile-name prod" "half-open profile can be disconnected"
+}
+
+t_disconnect_all_half_open() {
+  connected dev
+  half_open prod Reconnecting
+  run_vpn disconnect all
+  assert_eq "$(calls disconnect | awk '{print $3}' | paste -sd,)" "dev,prod" "disconnect all clears half-open too"
+}
+
 test_case "prints version" t_version
 test_case "prints help" t_help
 test_case "list follows import order" t_list_order
@@ -371,6 +439,14 @@ test_case "logs without a log file" t_logs_missing
 test_case "completion of first word" t_completion_first_word
 test_case "completion after disconnect" t_completion_disconnect_arg
 test_case "completion after logs" t_completion_logs_arg
+test_case "toggle resets a half-open profile" t_toggle_resets_half_open
+test_case "failed reset points at the daemon" t_reset_fails
+test_case "all resets a half-open profile" t_all_resets_half_open
+test_case "status flags half-open profiles" t_status_half_open
+test_case "status idle with a half-open profile" t_status_only_half_open
+test_case "list does not count half-open as connected" t_list_half_open
+test_case "disconnect a half-open profile" t_disconnect_named_half_open
+test_case "disconnect all includes half-open" t_disconnect_all_half_open
 
 echo
 echo "passed: $pass  failed: $fail"

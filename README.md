@@ -39,7 +39,7 @@ second between imports.
 $ vpn                       # picker: ● connected (uptime) / ○ not connected, Enter toggles
 $ vpn dev                   # connect, or disconnect if already connected
 $ vpn all                   # connect everything that is down, one browser login each
-$ vpn status                # ✓ Connected to dev (eu-central-1) 12:34
+$ vpn status                # ✓ Connected to dev (eu-central-1) 12:34, ! prod is half-open (...)
 $ vpn disconnect [dev|all]  # one, all, or a picker when several are up   (alias: down)
 $ vpn list                  # profiles in import order                     (alias: ls)
 $ vpn logs [dev]            # tail the daemon log, filtered by profile
@@ -72,6 +72,22 @@ browser login runs in the daemon. `vpn` polls `get-connection-status` and report
 Anything else is treated as a failure. On timeout or Ctrl-C the pending attempt is cancelled
 with `disconnect`. CLI errors arrive as `{"status":"Error","message":"..."}` on stderr with exit 1
 and are shown as `✗ message`; a CLI that fails without JSON is reported as the daemon being down.
+
+### Tunnels dropping when Docker starts a container
+
+Since 6.3 the daemon records the local subnets that are up when a tunnel connects, and drops
+every tunnel when a new one appears (`LocalNet: new LAN detected, stopping session` in the
+daemon log). A Docker bridge counts: `docker0` has no carrier until the first container or
+`docker build` RUN step attaches to it. The daemon then reconnects on its own, but a SAML
+profile needs a browser login nobody started: the first one waits in `WaitingForIdentity`
+for 10 minutes holding the SAML callback port, the others fail with `SamlPortUnavailable`,
+and the daemon refuses a new `connect` for the waiting one.
+
+- `vpn <profile>` and `vpn all` reset such a half-open connection (`disconnect`) before
+  connecting, `vpn disconnect` clears it, and `vpn status` lists it.
+- [`contrib/docker0-pin.service`](contrib/docker0-pin.service) keeps `docker0` up with a
+  dummy port, so containers on the default bridge no longer look like a new LAN. Compose and
+  other bridge networks are not covered.
 
 DNS: the daemon sets the pushed DNS server on the tunnel interface. Per-environment routing
 domains (so `*.example.internal` goes to the right tunnel when several are up) are not pushed by
